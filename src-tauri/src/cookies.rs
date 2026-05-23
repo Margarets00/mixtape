@@ -69,7 +69,7 @@ pub async fn extract_cookies_to_tempfile(app: tauri::AppHandle) -> Result<(), St
         Err(_) => return Ok(()),
     };
 
-    let result = tokio::process::Command::new(&ytdlp_path)
+    let result = crate::download::ytdlp_command(&ytdlp_path)
         .args([
             "--cookies-from-browser",
             &browser,

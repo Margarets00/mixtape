@@ -1,7 +1,6 @@
 use std::process::{Command as StdCommand, Stdio};
 use tauri::Manager;
 use tokio::io::AsyncBufReadExt;
-use tokio::process::Command;
 
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(tag = "type", content = "data")]
@@ -108,18 +107,8 @@ fn read_dep_path_from_settings(key: &str) -> Option<String> {
 
 /// Locate a binary name on the system PATH.
 fn which_in_path(name: &str) -> Result<std::path::PathBuf, String> {
-    let path_var = std::env::var("PATH").unwrap_or_default();
-    let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
-    for dir in path_var.split(sep) {
-        let candidate = std::path::Path::new(dir).join(name);
-        if sidecar_candidate_is_usable(name, &candidate) {
-            return Ok(candidate);
-        }
-    }
-    // Also check common macOS Homebrew paths not always in PATH when launched as .app
-    #[cfg(target_os = "macos")]
-    for prefix in &["/opt/homebrew/bin", "/usr/local/bin"] {
-        let candidate = std::path::Path::new(prefix).join(name);
+    for dir in ytdlp_search_paths() {
+        let candidate = dir.join(name);
         if sidecar_candidate_is_usable(name, &candidate) {
             return Ok(candidate);
         }
@@ -175,9 +164,51 @@ pub fn ffmpeg_location_arg(ffmpeg_path: &std::path::Path) -> String {
 /// which corrupts Korean and other non-ASCII output. PYTHONUTF8=1 fixes this.
 pub fn ytdlp_command(path: &std::path::Path) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(path);
+    if let Some(path_env) = augmented_path_env() {
+        cmd.env("PATH", path_env);
+    }
     #[cfg(target_os = "windows")]
     cmd.env("PYTHONUTF8", "1");
     cmd
+}
+
+fn ytdlp_search_paths() -> Vec<std::path::PathBuf> {
+    let mut paths: Vec<std::path::PathBuf> = std::env::var_os("PATH")
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_default();
+
+    // GUI apps launched from Finder/Homebrew do not inherit the user's shell PATH.
+    // yt-dlp may still need Homebrew-installed deno/node to solve YouTube JS challenges.
+    #[cfg(target_os = "macos")]
+    for path in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        paths.push(std::path::PathBuf::from(path));
+    }
+
+    #[cfg(target_os = "linux")]
+    for path in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        paths.push(std::path::PathBuf::from(path));
+    }
+
+    dedupe_paths(paths)
+}
+
+fn augmented_path_env() -> Option<std::ffi::OsString> {
+    let paths = ytdlp_search_paths();
+    if paths.is_empty() {
+        return None;
+    }
+    std::env::join_paths(paths).ok()
+}
+
+fn dedupe_paths(paths: Vec<std::path::PathBuf>) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for path in paths {
+        if path.as_os_str().is_empty() || out.iter().any(|existing| existing == &path) {
+            continue;
+        }
+        out.push(path);
+    }
+    out
 }
 
 pub fn parse_yt_dlp_line(line: &str) -> Option<DownloadEvent> {
@@ -283,7 +314,7 @@ pub async fn download(
         (template, path)
     } else {
         // Step 1: Get raw title (no download)
-        let title_output = Command::new(&ytdlp_path)
+        let title_output = ytdlp_command(&ytdlp_path)
             .args(["--ignore-config", "--print", "title"])
             .args(&cookie_args)
             .arg(&url)
@@ -303,7 +334,7 @@ pub async fn download(
     };
 
     // Step 2: Spawn download process with streaming output
-    let mut child = Command::new(&ytdlp_path)
+    let mut child = ytdlp_command(&ytdlp_path)
         .args([
             "--ignore-config",
             "-f",

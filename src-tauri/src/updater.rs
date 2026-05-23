@@ -1,5 +1,3 @@
-use tokio::process::Command;
-
 use crate::download::locate_sidecar;
 
 #[derive(serde::Serialize)]
@@ -23,7 +21,7 @@ pub async fn check_ytdlp_version() -> Result<VersionInfo, String> {
 
 async fn get_current_version() -> Result<String, String> {
     let ytdlp_path = locate_sidecar("yt-dlp")?;
-    let output = Command::new(&ytdlp_path)
+    let output = crate::download::ytdlp_command(&ytdlp_path)
         .args(["--version"])
         .output()
         .await

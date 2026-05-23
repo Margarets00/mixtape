@@ -23,7 +23,7 @@ pub async fn preview_start(
         crate::cookies::cookie_file_args(&state)
     };
 
-    let mut child = tokio::process::Command::new(&ytdlp)
+    let mut child = crate::download::ytdlp_command(&ytdlp)
         .args([
             "--ignore-config",
             "--download-sections",

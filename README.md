@@ -61,7 +61,7 @@ irm https://raw.githubusercontent.com/Margarets00/mixtape/main/install.ps1 | iex
 curl -fsSL https://raw.githubusercontent.com/Margarets00/mixtape/main/install.sh | sh
 ```
 
-> Homebrew/Scoop variants are **no-preinstall** builds — yt-dlp and ffmpeg must be installed separately (brew/scoop handle this automatically as dependencies). The app will guide you if anything is missing.
+> Homebrew/Scoop variants are **no-preinstall** builds — yt-dlp, ffmpeg, and a JavaScript runtime for yt-dlp's YouTube challenge solver must be installed separately (brew/scoop handle this automatically as dependencies). The app will guide you if anything is missing.
 
 ## Download
 
@@ -69,10 +69,10 @@ Pre-built binaries are available on the [Releases](../../releases) page.
 
 Two variants are provided per platform:
 
-| Variant | File suffix | yt-dlp / ffmpeg |
+| Variant | File suffix | yt-dlp / ffmpeg / JS runtime |
 |---------|-------------|-----------------|
 | **Full** | *(none)* | Bundled — install and run immediately |
-| **No-Preinstall** | `-np` | Not bundled — you must install yt-dlp and ffmpeg separately |
+| **No-Preinstall** | `-np` | Not bundled — you must install yt-dlp, ffmpeg, and deno/node separately |
 
 ### Full (recommended)
 
@@ -86,22 +86,24 @@ Download the installer for your platform and launch. No extra setup required.
 
 ### No-Preinstall
 
-For users who already have yt-dlp and ffmpeg installed (e.g. via Homebrew, pip, winget).
+For users who already have yt-dlp, ffmpeg, and deno/node installed (e.g. via Homebrew, pip, winget).
 The app detects them automatically on launch; if not found, a setup screen lets you point to the binaries manually.
 
 Install dependencies first:
 
 ```bash
 # macOS
-brew install yt-dlp ffmpeg
+brew install yt-dlp ffmpeg deno
 
 # Windows
 winget install yt-dlp
 winget install ffmpeg
+winget install DenoLand.Deno
 
 # Linux / pip
 pip install yt-dlp
 sudo apt install ffmpeg   # or equivalent
+# Install deno or node with your distro/package manager
 ```
 
 Then download the `-np` installer from the Releases page.
