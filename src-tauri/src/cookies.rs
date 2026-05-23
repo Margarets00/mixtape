@@ -103,6 +103,20 @@ pub fn cookie_file_args(state: &crate::state::AppState) -> Vec<String> {
     vec![]
 }
 
+/// yt-dlp Command에 추가할 브라우저 쿠키 인자 반환.
+/// cookie_browser가 Some(browser)이면 vec!["--cookies-from-browser", browser]
+/// None이면 빈 Vec
+/// 파일 사전 추출 없이 다운로드 시점에 브라우저에서 직접 쿠키를 읽음.
+pub fn cookie_browser_args(state: &crate::state::AppState) -> Vec<String> {
+    if let Ok(guard) = state.cookie_browser.lock() {
+        if let Some(ref browser) = *guard {
+            return vec!["--cookies-from-browser".to_string(), browser.clone()];
+        }
+    }
+    vec![]
+}
+
+
 #[cfg(target_os = "macos")]
 async fn detect_macos_default_browser() -> Option<String> {
     // LSCopyDefaultHandlerForURLScheme 대신 defaults read 사용

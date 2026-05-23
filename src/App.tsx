@@ -12,6 +12,7 @@ import { HelpModal } from "./components/HelpModal";
 import { useAutoUpdate } from "./hooks/useAutoUpdate";
 import type { SearchResult } from "./components/SearchResultRow";
 import type { PlaylistTrack } from "./components/PlaylistTrackRow";
+import type { DebugLogEntry } from "./debug";
 
 type Tab = "search" | "queue" | "history" | "settings";
 
@@ -137,10 +138,35 @@ function App() {
   const [depsReady, setDepsReady] = useState(true); // optimistic — flips false only if check_deps reports missing
   const [showHelp, setShowHelp] = useState(false);
   const [initialDeps, setInitialDeps] = useState<DepsResult | null>(null);
+  const [debugMode, setDebugMode] = useState(false);
+  const [debugLogs, setDebugLogs] = useState<DebugLogEntry[]>([]);
 
   const { updateAvailable, version, install, dismiss } = useAutoUpdate();
 
   const queueBadgeCount = queue.length;
+
+  const addDebugLog = (source: string, message: string) => {
+    setDebugLogs((logs) => [
+      {
+        id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        at: new Date().toLocaleTimeString(),
+        source,
+        message,
+      },
+      ...logs,
+    ].slice(0, 200));
+  };
+
+  useEffect(() => {
+    (async () => {
+      const { load } = await import("@tauri-apps/plugin-store");
+      const store = await load("app-settings.json", { defaults: {} });
+      const savedDebugMode = await store.get<boolean | null>("debug_mode");
+      if (savedDebugMode !== null && savedDebugMode !== undefined) {
+        setDebugMode(savedDebugMode);
+      }
+    })().catch((e) => addDebugLog("settings", `Failed to load debug mode: ${String(e)}`));
+  }, []);
 
   // Check deps on mount — gate main UI until yt-dlp + ffmpeg are found
   useEffect(() => {
@@ -150,10 +176,11 @@ function App() {
         const result = await invoke<DepsResult>("check_deps");
         setInitialDeps(result);
         setDepsReady(result.ytdlp.found && result.ffmpeg.found);
-      } catch {
+      } catch (e) {
         // If check_deps command doesn't exist (full bundled build without this command),
         // assume deps are ready and proceed normally.
         setDepsReady(true);
+        addDebugLog("deps", `check_deps unavailable or failed: ${String(e)}`);
       }
     })();
   }, []);
@@ -181,7 +208,9 @@ function App() {
       if (savedBrowser) {
         await invoke("set_cookie_browser", { browser: savedBrowser });
         // 쿠키 추출 — 저장된 브라우저 있을 때만 실행 (keychain 접근)
-        await invoke("extract_saved_cookies").catch(() => {/* 실패 무시 */});
+        await invoke("extract_saved_cookies").catch((e) => {
+          addDebugLog("cookies", `extract_saved_cookies failed: ${String(e)}`);
+        });
       }
     })();
   }, []);
@@ -195,7 +224,7 @@ function App() {
     }
   };
 
-  if (!depsReady && initialDeps) {
+  if (!debugMode && !depsReady && initialDeps) {
     return (
       <SetupScreen
         deps={initialDeps}
@@ -293,6 +322,8 @@ function App() {
             downloadedIds={downloadedIds}
             searchState={searchState}
             onSearchStateChange={setSearchState}
+            debugMode={debugMode}
+            onDebugLog={addDebugLog}
           />
         </div>
         {activeTab === "queue" && (
@@ -301,12 +332,21 @@ function App() {
             dispatch={dispatch}
             onNavigateSettings={() => setActiveTab("settings")}
             onHistoryUpdate={refreshDownloadedIds}
+            debugMode={debugMode}
+            onDebugLog={addDebugLog}
           />
         )}
         {activeTab === "history" && (
           <HistoryTab dispatch={dispatch} queue={queue} />
         )}
-        {activeTab === "settings" && <SettingsTab />}
+        {activeTab === "settings" && (
+          <SettingsTab
+            debugMode={debugMode}
+            onDebugModeChange={setDebugMode}
+            debugLogs={debugLogs}
+            onClearDebugLogs={() => setDebugLogs([])}
+          />
+        )}
       </main>
 
       <PlayerBar track={previewTrack} onStop={() => setPreviewTrack(null)} />

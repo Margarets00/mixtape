@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { load } from '@tauri-apps/plugin-store';
 import { invoke } from '@tauri-apps/api/core';
+import type { DebugLogEntry } from '../debug';
 
 interface DepStatus {
   found: boolean;
@@ -12,6 +13,13 @@ interface DepStatus {
 interface DepsResult {
   ytdlp: DepStatus;
   ffmpeg: DepStatus;
+}
+
+interface SettingsTabProps {
+  debugMode?: boolean;
+  onDebugModeChange?: (enabled: boolean) => void;
+  debugLogs?: DebugLogEntry[];
+  onClearDebugLogs?: () => void;
 }
 
 function previewFilename(pattern: string): string {
@@ -26,7 +34,12 @@ function previewFilename(pattern: string): string {
   );
 }
 
-export function SettingsTab() {
+export function SettingsTab({
+  debugMode = false,
+  onDebugModeChange,
+  debugLogs = [],
+  onClearDebugLogs,
+}: SettingsTabProps) {
   const [apiKey, setApiKey] = useState('');
   const [showKey, setShowKey] = useState(false);
   const [savedConfirm, setSavedConfirm] = useState(false);
@@ -111,6 +124,13 @@ export function SettingsTab() {
     await store.save();
   };
 
+  const handleToggleDebugMode = async (checked: boolean) => {
+    onDebugModeChange?.(checked);
+    const store = await load('app-settings.json', { defaults: {} });
+    await store.set('debug_mode', checked);
+    await store.save();
+  };
+
   const handleSelectBrowser = async (browser: string | null) => {
     setCookieBrowser(browser);
     setCookieStatus(browser ? 'ok' : 'none');
@@ -125,6 +145,22 @@ export function SettingsTab() {
       ? '...' + saveDir.slice(-37)
       : saveDir
     : 'No folder selected';
+  const debugFallbackDeps: DepsResult = {
+    ytdlp: { found: false, path: null, version: null },
+    ffmpeg: { found: false, path: null, version: null },
+  };
+  const displayDeps = deps ?? (debugMode ? debugFallbackDeps : null);
+  const dependencyMode = (() => {
+    const paths = [displayDeps?.ytdlp.path, displayDeps?.ffmpeg.path].filter(Boolean) as string[];
+    if (paths.length === 0) return 'unknown';
+    const sidecar = paths.some((path) =>
+      path.includes('/target/debug/') ||
+      path.includes('/target/release/') ||
+      path.includes('/src-tauri/binaries/') ||
+      path.includes('.app/Contents/MacOS/')
+    );
+    return sidecar ? 'bundled sidecar' : 'system/custom install';
+  })();
 
   return (
     <div>
@@ -349,13 +385,13 @@ export function SettingsTab() {
       </div>
 
       {/* Dependencies section */}
-      {deps && (
+      {displayDeps && (
         <div style={{ marginBottom: '32px' }}>
           <div style={{ fontFamily: 'var(--font-display)', fontSize: '10px', marginBottom: '12px', color: 'var(--color-black)' }}>
             DEPENDENCIES
           </div>
           {(['ytdlp', 'ffmpeg'] as const).map((key) => {
-            const dep = deps[key];
+            const dep = displayDeps[key];
             return (
               <div
                 key={key}
@@ -397,6 +433,68 @@ export function SettingsTab() {
           })}
         </div>
       )}
+
+      {/* Debug section */}
+      <div style={{ marginBottom: '8px' }}>
+        <div style={{ fontFamily: 'var(--font-display)', fontSize: '10px', marginBottom: '8px', color: 'var(--color-black)' }}>
+          DEBUG MODE
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
+          <input
+            id="debug-mode-toggle"
+            type="checkbox"
+            checked={debugMode}
+            onChange={(e) => handleToggleDebugMode(e.target.checked)}
+          />
+          <label htmlFor="debug-mode-toggle" style={{ fontFamily: 'var(--font-body)', fontSize: '14px', color: 'var(--color-blue-dark)' }}>
+            Show raw download diagnostics and render hidden conditional UI
+          </label>
+        </div>
+
+        {debugMode && (
+          <>
+            <div style={{ fontFamily: 'var(--font-body)', fontSize: '13px', color: 'var(--color-blue-dark)', marginBottom: '12px' }}>
+              Dependency mode: {dependencyMode}
+            </div>
+            <div
+              style={{
+                border: 'var(--border-style)',
+                padding: '12px',
+                background: 'rgba(0, 0, 0, 0.04)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
+                <div style={{ fontFamily: 'var(--font-display)', fontSize: '10px', color: 'var(--color-black)', flex: 1 }}>
+                  ERROR LOGS
+                </div>
+                <button
+                  type="button"
+                  onClick={onClearDebugLogs}
+                  disabled={debugLogs.length === 0}
+                  style={{ fontFamily: 'var(--font-display)', fontSize: '10px', padding: '4px 10px' }}
+                >
+                  CLEAR
+                </button>
+              </div>
+              <div
+                style={{
+                  maxHeight: '260px',
+                  overflow: 'auto',
+                  fontFamily: 'monospace',
+                  fontSize: '11px',
+                  color: 'var(--color-black)',
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                }}
+              >
+                {debugLogs.length === 0
+                  ? '~ no debug logs yet ~'
+                  : debugLogs.map((log) => `[${log.at}] ${log.source}: ${log.message}`).join('\n\n')}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
     </div>
   );
 }

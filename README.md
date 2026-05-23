@@ -16,7 +16,7 @@ A personal YouTube music downloader with a Y2K retro aesthetic. Built for privat
 
 ## Features
 
-- **Search** — Find YouTube videos by keyword; falls back to yt-dlp scraping when no API key is set
+- **Search** — Find YouTube videos by keyword; falls back to YouTube web search when no API key is set
 - **Queue** — Add tracks to a download queue and batch-download them at once
 - **History** — Browse past downloads and re-queue any track with one click
 - **Settings** — Optional YouTube Data API key, custom save folder, and configurable filename pattern (`{title}`, `{artist}`, `{channel}`, `{year}`, `{track_num}`)
@@ -26,10 +26,10 @@ A personal YouTube music downloader with a Y2K retro aesthetic. Built for privat
 - [Tauri](https://tauri.app) — native macOS/Windows/Linux shell
 - React + TypeScript — frontend UI
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) — video/audio extraction
-- [ffmpeg](https://ffmpeg.org) — MP3 conversion (yt-dlp extracts the stream; ffmpeg handles the audio encoding)
+- [ffmpeg/ffprobe](https://ffmpeg.org) — MP3 conversion, metadata, and thumbnail embedding
 
-> yt-dlp and ffmpeg are always bundled at their latest versions. This is intentional — yt-dlp needs frequent updates to keep up with YouTube changes, and we want to make sure things keep working without any action needed on your end.
-> / yt-dlp와 ffmpeg는 항상 최신 버전으로 번들됩니다. YouTube의 잦은 변경에 계속 대응하기 위한 의도적인 선택으로, 별도 조치 없이도 정상 동작을 유지할 수 있습니다.
+> yt-dlp and ffmpeg/ffprobe are always bundled at their latest versions. This is intentional — yt-dlp needs frequent updates to keep up with YouTube changes, and we want to make sure things keep working without any action needed on your end.
+> / yt-dlp와 ffmpeg/ffprobe는 항상 최신 버전으로 번들됩니다. YouTube의 잦은 변경에 계속 대응하기 위한 의도적인 선택으로, 별도 조치 없이도 정상 동작을 유지할 수 있습니다.
 
 ## Install
 
@@ -111,9 +111,9 @@ Then download the `-np` installer from the Releases page.
 ```bash
 # Prerequisites: Node.js, Rust, Cargo
 
-# Full build (bundles yt-dlp + ffmpeg sidecars)
+# Full build (bundles yt-dlp + ffmpeg/ffprobe sidecars)
 npm install
-bash scripts/download-sidecars.sh   # downloads yt-dlp + ffmpeg binaries
+bash scripts/download-sidecars.sh   # downloads yt-dlp + ffmpeg/ffprobe binaries
 npm run tauri build
 
 # No-preinstall build (no sidecars — users provide their own yt-dlp/ffmpeg)

@@ -37,13 +37,16 @@ pub struct MetadataOverride {
 pub async fn queue_download(
     app: tauri::AppHandle,
     item_id: String,
+    item_title: Option<String>,
     video_url: String,
     save_dir: String,
     filename_pattern: Option<String>,
     embed_thumbnail: Option<bool>,
     metadata_overrides: Option<MetadataOverride>,
+    debug_mode: Option<bool>,
     on_event: tauri::ipc::Channel<crate::download::DownloadEvent>,
 ) -> Result<(), String> {
+    let debug_mode = debug_mode.unwrap_or(false);
     // Acquire semaphore permit — blocks if 2 downloads already running (QUEUE-04)
     let sem = app
         .state::<crate::state::AppState>()
@@ -63,24 +66,32 @@ pub async fn queue_download(
 
     let ytdlp_path = crate::download::locate_sidecar("yt-dlp")?;
     let ffmpeg_path = crate::download::locate_sidecar("ffmpeg")?;
-    let ffmpeg_str = ffmpeg_path.to_string_lossy().to_string();
+    let ffmpeg_location = crate::download::ffmpeg_location_arg(&ffmpeg_path);
+    if debug_mode {
+        let _ = on_event.send(crate::download::DownloadEvent::DebugLog {
+            level: "info".to_string(),
+            message: format!(
+                "queue download start item_id={} url={} ytdlp={} ffmpeg={} save_dir={}",
+                item_id,
+                video_url,
+                ytdlp_path.display(),
+                ffmpeg_path.display(),
+                save_dir
+            ),
+        });
+    }
 
     // Get cookie args from AppState before entering spawned task (avoids lifetime issues)
     let cookie_args: Vec<String> = {
         let state = app.state::<crate::state::AppState>();
-        crate::cookies::cookie_file_args(&state)
+        crate::cookies::cookie_browser_args(&state)
     };
 
-    // Pre-fetch title for clean filename (outside the retry loop — happens once)
-    let title_output = crate::download::ytdlp_command(&ytdlp_path)
-        .args(["--print", "title", &video_url])
-        .args(&cookie_args)
-        .output()
-        .await
-        .map_err(|e| format!("Failed to get title: {}", e))?;
-
-    let raw_title = String::from_utf8_lossy(&title_output.stdout)
-        .trim()
+    let raw_title = item_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .unwrap_or(&item_id)
         .to_string();
     let cleaned_title = crate::title::clean_title(&raw_title);
     let safe_title = crate::title::sanitize_filename(&cleaned_title);
@@ -127,23 +138,28 @@ pub async fn queue_download(
             // Spawn yt-dlp download process for this attempt
             let mut child = match crate::download::ytdlp_command(&ytdlp_path)
                 .args([
+                    "--ignore-config",
+                    "-f",
+                    "bestaudio/best",
                     "-x",
                     "--audio-format",
                     "mp3",
                     "--audio-quality",
                     "0",
                     "--embed-metadata",
+                    "--output-na-placeholder",
+                    "",
                     "--ffmpeg-location",
-                    &ffmpeg_str,
+                    &ffmpeg_location,
                     "--progress-template",
                     "download:PROGRESS %(progress._percent)f %(progress._speed_str)s %(progress._eta_str)s",
                     "--newline",
                     "-o",
                     &output_template,
-                    &video_url,
                 ])
                 .args(&cookie_args)
                 .args(&extra_args)
+                .arg(&video_url)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
@@ -172,6 +188,9 @@ pub async fn queue_download(
             let stderr = child.stderr.take().unwrap();
 
             let on_event_stdout = on_event.clone();
+            let on_event_stderr = on_event.clone();
+            let observed_output_path: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let observed_output_path_writer = observed_output_path.clone();
             // Stderr lines are collected for 429 detection after process exits
             let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let stderr_lines_writer = stderr_lines.clone();
@@ -180,6 +199,17 @@ pub async fn queue_download(
             let stdout_task = tauri::async_runtime::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
+                    if let Some(path) = crate::download::parse_yt_dlp_output_path(&line) {
+                        if let Ok(mut guard) = observed_output_path_writer.lock() {
+                            *guard = Some(path);
+                        }
+                    }
+                    if debug_mode {
+                        let _ = on_event_stdout.send(crate::download::DownloadEvent::DebugLog {
+                            level: "stdout".to_string(),
+                            message: line.clone(),
+                        });
+                    }
                     if let Some(evt) = crate::download::parse_yt_dlp_line(&line) {
                         let _ = on_event_stdout.send(evt);
                     }
@@ -190,6 +220,12 @@ pub async fn queue_download(
             let stderr_task = tauri::async_runtime::spawn(async move {
                 let mut reader = tokio::io::BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
+                    if debug_mode {
+                        let _ = on_event_stderr.send(crate::download::DownloadEvent::DebugLog {
+                            level: "stderr".to_string(),
+                            message: line.clone(),
+                        });
+                    }
                     if let Ok(mut guard) = stderr_lines_writer.lock() {
                         guard.push(line);
                     }
@@ -215,8 +251,17 @@ pub async fn queue_download(
             match wait_result {
                 Ok(status) => {
                     if status.success() {
+                        let observed_path = observed_output_path
+                            .lock()
+                            .ok()
+                            .and_then(|guard| guard.clone())
+                            .unwrap_or_else(|| output_path.clone());
+                        let final_path = crate::title::clean_final_download_path(&observed_path);
+                        if final_path != observed_path {
+                            let _ = std::fs::rename(&observed_path, &final_path);
+                        }
                         let _ = on_event
-                            .send(crate::download::DownloadEvent::Done { path: output_path });
+                            .send(crate::download::DownloadEvent::Done { path: final_path });
                         break;
                     }
 

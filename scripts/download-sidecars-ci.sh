@@ -29,6 +29,7 @@ case "$BUILD_TARGET" in
     # arm64 ffmpeg: use Homebrew on the macOS CI runner (macos-latest is Apple Silicon)
     brew install ffmpeg 2>/dev/null || true
     ARM64_FFMPEG="$(which ffmpeg)"
+    ARM64_FFPROBE="$(which ffprobe)"
 
     TMP=$(mktemp -d)
     trap 'rm -rf "$TMP"' EXIT
@@ -45,17 +46,37 @@ case "$BUILD_TARGET" in
       exit 1
     fi
 
+    echo "Downloading ffprobe x86_64 from evermeet.cx..."
+    curl -fsSL -o "$TMP/ffprobe-x86.zip" \
+      "https://evermeet.cx/ffmpeg/getrelease/ffprobe/zip"
+    unzip -q "$TMP/ffprobe-x86.zip" -d "$TMP/ffprobe-x86"
+    X86_FFPROBE=$(find "$TMP/ffprobe-x86" -maxdepth 2 -name "ffprobe" -type f | head -1)
+
+    if [[ -z "$X86_FFPROBE" ]]; then
+      echo "ERROR: x86_64 ffprobe binary not found in zip archive" >&2
+      exit 1
+    fi
+
     # lipo-merge arm64 + x86_64 into universal binary
     echo "Merging arm64 + x86_64 ffmpeg with lipo..."
     lipo -create "$ARM64_FFMPEG" "$X86_FFMPEG" \
       -output "$BINARIES_DIR/ffmpeg-universal"
+    echo "Merging arm64 + x86_64 ffprobe with lipo..."
+    lipo -create "$ARM64_FFPROBE" "$X86_FFPROBE" \
+      -output "$BINARIES_DIR/ffprobe-universal"
 
     cp "$BINARIES_DIR/ffmpeg-universal" "$BINARIES_DIR/ffmpeg-aarch64-apple-darwin"
     cp "$BINARIES_DIR/ffmpeg-universal" "$BINARIES_DIR/ffmpeg-x86_64-apple-darwin"
     cp "$BINARIES_DIR/ffmpeg-universal" "$BINARIES_DIR/ffmpeg-universal-apple-darwin"
+    cp "$BINARIES_DIR/ffprobe-universal" "$BINARIES_DIR/ffprobe-aarch64-apple-darwin"
+    cp "$BINARIES_DIR/ffprobe-universal" "$BINARIES_DIR/ffprobe-x86_64-apple-darwin"
+    cp "$BINARIES_DIR/ffprobe-universal" "$BINARIES_DIR/ffprobe-universal-apple-darwin"
     chmod +x "$BINARIES_DIR/ffmpeg-aarch64-apple-darwin" \
               "$BINARIES_DIR/ffmpeg-x86_64-apple-darwin" \
-              "$BINARIES_DIR/ffmpeg-universal-apple-darwin"
+              "$BINARIES_DIR/ffmpeg-universal-apple-darwin" \
+              "$BINARIES_DIR/ffprobe-aarch64-apple-darwin" \
+              "$BINARIES_DIR/ffprobe-x86_64-apple-darwin" \
+              "$BINARIES_DIR/ffprobe-universal-apple-darwin"
 
     echo ""
     echo "Sidecars ready for universal-apple-darwin:"
@@ -63,6 +84,8 @@ case "$BUILD_TARGET" in
     echo "  yt-dlp-x86_64-apple-darwin   (universal)"
     echo "  ffmpeg-aarch64-apple-darwin  (universal lipo)"
     echo "  ffmpeg-x86_64-apple-darwin   (universal lipo)"
+    echo "  ffprobe-aarch64-apple-darwin (universal lipo)"
+    echo "  ffprobe-x86_64-apple-darwin  (universal lipo)"
     ;;
   *)
     # Delegate to existing script for Windows and Linux

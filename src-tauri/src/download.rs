@@ -1,4 +1,4 @@
-use std::process::Stdio;
+use std::process::{Command as StdCommand, Stdio};
 use tauri::Manager;
 use tokio::io::AsyncBufReadExt;
 use tokio::process::Command;
@@ -19,6 +19,10 @@ pub enum DownloadEvent {
     Error {
         message: String,
     },
+    DebugLog {
+        level: String,
+        message: String,
+    },
     RetryWait {
         attempt: u32,
         wait_secs: u64,
@@ -36,7 +40,7 @@ pub fn locate_sidecar(name: &str) -> Result<std::path::PathBuf, String> {
     let env_key = if name == "yt-dlp" { "YTDLP_PATH" } else { "FFMPEG_PATH" };
     if let Ok(p) = std::env::var(env_key) {
         let path = std::path::PathBuf::from(&p);
-        if path.exists() {
+        if sidecar_candidate_is_usable(name, &path) {
             return Ok(path);
         }
     }
@@ -45,7 +49,7 @@ pub fn locate_sidecar(name: &str) -> Result<std::path::PathBuf, String> {
     let settings_key = if name == "yt-dlp" { "dep_path_ytdlp" } else { "dep_path_ffmpeg" };
     if let Some(p) = read_dep_path_from_settings(settings_key) {
         let path = std::path::PathBuf::from(&p);
-        if path.exists() {
+        if sidecar_candidate_is_usable(name, &path) {
             return Ok(path);
         }
     }
@@ -56,7 +60,7 @@ pub fn locate_sidecar(name: &str) -> Result<std::path::PathBuf, String> {
         if let Some(dir) = exe.parent() {
             // Dev mode: no triple suffix
             let simple = dir.join(format!("{}{}", name, ext));
-            if simple.exists() {
+            if sidecar_candidate_is_usable(name, &simple) {
                 return Ok(simple);
             }
             // Production mode: with target triple
@@ -73,7 +77,7 @@ pub fn locate_sidecar(name: &str) -> Result<std::path::PathBuf, String> {
             };
             if !triple.is_empty() {
                 let with_triple = dir.join(format!("{}-{}{}", name, triple, ext));
-                if with_triple.exists() {
+                if sidecar_candidate_is_usable(name, &with_triple) {
                     return Ok(with_triple);
                 }
             }
@@ -108,7 +112,7 @@ fn which_in_path(name: &str) -> Result<std::path::PathBuf, String> {
     let sep = if cfg!(target_os = "windows") { ';' } else { ':' };
     for dir in path_var.split(sep) {
         let candidate = std::path::Path::new(dir).join(name);
-        if candidate.exists() {
+        if sidecar_candidate_is_usable(name, &candidate) {
             return Ok(candidate);
         }
     }
@@ -116,11 +120,54 @@ fn which_in_path(name: &str) -> Result<std::path::PathBuf, String> {
     #[cfg(target_os = "macos")]
     for prefix in &["/opt/homebrew/bin", "/usr/local/bin"] {
         let candidate = std::path::Path::new(prefix).join(name);
-        if candidate.exists() {
+        if sidecar_candidate_is_usable(name, &candidate) {
             return Ok(candidate);
         }
     }
     Err(format!("'{}' not found in PATH", name))
+}
+
+fn sidecar_candidate_is_usable(name: &str, path: &std::path::Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    if name == "yt-dlp" {
+        return true;
+    }
+    if !binary_runs(name, path) {
+        return false;
+    }
+    name != "ffmpeg" || has_sibling_ffprobe(path)
+}
+
+fn binary_runs(name: &str, path: &std::path::Path) -> bool {
+    let arg = if name == "ffmpeg" { "-version" } else { "--version" };
+    StdCommand::new(path)
+        .arg(arg)
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false)
+}
+
+fn has_sibling_ffprobe(ffmpeg_path: &std::path::Path) -> bool {
+    let Some(dir) = ffmpeg_path.parent() else {
+        return false;
+    };
+    let ffprobe_name = if cfg!(target_os = "windows") {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    };
+    binary_runs("ffmpeg", &dir.join(ffprobe_name))
+}
+
+pub fn ffmpeg_location_arg(ffmpeg_path: &std::path::Path) -> String {
+    if has_sibling_ffprobe(ffmpeg_path) {
+        if let Some(dir) = ffmpeg_path.parent() {
+            return dir.to_string_lossy().to_string();
+        }
+    }
+    ffmpeg_path.to_string_lossy().to_string()
 }
 
 /// Create a Command for a yt-dlp sidecar with UTF-8 forced on Windows.
@@ -159,6 +206,10 @@ pub fn parse_yt_dlp_line(line: &str) -> Option<DownloadEvent> {
         || line.contains("This video is not available")
         || line.contains("Sign in to confirm")
         || line.contains("Private video")
+        || line.contains("only available to Music Premium")
+        || line.contains("Music Premium members")
+        || line.contains("rate-limited")
+        || line.contains("rate_limited")
         || line.contains("ffmpeg not found")
         || line.contains("ffprobe and ffmpeg not found")
         || line.contains("urlopen error")
@@ -173,16 +224,33 @@ pub fn parse_yt_dlp_line(line: &str) -> Option<DownloadEvent> {
     None
 }
 
+pub fn parse_yt_dlp_output_path(line: &str) -> Option<String> {
+    if let Some(path) = line.strip_prefix("[ExtractAudio] Destination: ") {
+        return Some(path.trim().to_string());
+    }
+    for marker in [
+        "[Metadata] Adding metadata to ",
+        "[EmbedThumbnail] ffmpeg: Adding thumbnail to ",
+    ] {
+        if let Some(rest) = line.strip_prefix(marker) {
+            return Some(rest.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
 #[tauri::command]
 pub async fn download(
     app: tauri::AppHandle,
     url: String,
     save_dir: String,
     on_event: tauri::ipc::Channel<DownloadEvent>,
+    debug_mode: Option<bool>,
 ) -> Result<(), String> {
+    let debug_mode = debug_mode.unwrap_or(false);
     let ytdlp_path = locate_sidecar("yt-dlp")?;
     let ffmpeg_path = locate_sidecar("ffmpeg")?;
-    let ffmpeg_str = ffmpeg_path.to_string_lossy().to_string();
+    let ffmpeg_location = ffmpeg_location_arg(&ffmpeg_path);
 
     // Detect playlists: skip blocking title-fetch and use yt-dlp's own naming.
     // For single videos we pre-fetch the title so we can clean noise words.
@@ -191,11 +259,23 @@ pub async fn download(
     // Get cookie args from AppState before entering async branches
     let cookie_args = {
         let state = app.state::<crate::state::AppState>();
-        crate::cookies::cookie_file_args(&state)
+        crate::cookies::cookie_browser_args(&state)
     };
 
     // Emit Starting immediately — covers the title-fetch gap before progress begins
     let _ = on_event.send(DownloadEvent::Starting);
+    if debug_mode {
+        let _ = on_event.send(DownloadEvent::DebugLog {
+            level: "info".to_string(),
+            message: format!(
+                "download start url={} ytdlp={} ffmpeg={} save_dir={}",
+                url,
+                ytdlp_path.display(),
+                ffmpeg_path.display(),
+                save_dir
+            ),
+        });
+    }
 
     let (output_template, output_path) = if is_playlist {
         let template = format!("{}/%(playlist_index)02d - %(title)s.%(ext)s", save_dir);
@@ -204,8 +284,9 @@ pub async fn download(
     } else {
         // Step 1: Get raw title (no download)
         let title_output = Command::new(&ytdlp_path)
-            .args(["--print", "title", &url])
+            .args(["--ignore-config", "--print", "title"])
             .args(&cookie_args)
+            .arg(&url)
             .output()
             .await
             .map_err(|e| format!("Failed to get title: {}", e))?;
@@ -224,22 +305,27 @@ pub async fn download(
     // Step 2: Spawn download process with streaming output
     let mut child = Command::new(&ytdlp_path)
         .args([
+            "--ignore-config",
+            "-f",
+            "bestaudio/best",
             "-x",
             "--audio-format",
             "mp3",
             "--audio-quality",
             "0",
             "--embed-metadata",
+            "--output-na-placeholder",
+            "",
             "--ffmpeg-location",
-            &ffmpeg_str,
+            &ffmpeg_location,
             "--progress-template",
             "download:PROGRESS %(progress._percent)f %(progress._speed_str)s %(progress._eta_str)s",
             "--newline",
             "-o",
             &output_template,
-            &url,
         ])
         .args(&cookie_args)
+        .arg(&url)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -258,11 +344,25 @@ pub async fn download(
 
     let on_event_stdout = on_event.clone();
     let on_event_stderr = on_event.clone();
+    let observed_output_path: std::sync::Arc<std::sync::Mutex<Option<String>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let observed_output_path_writer = observed_output_path.clone();
 
     // Stream stdout (progress lines)
     tauri::async_runtime::spawn(async move {
         let mut reader = tokio::io::BufReader::new(stdout).lines();
         while let Ok(Some(line)) = reader.next_line().await {
+            if let Some(path) = parse_yt_dlp_output_path(&line) {
+                if let Ok(mut guard) = observed_output_path_writer.lock() {
+                    *guard = Some(path);
+                }
+            }
+            if debug_mode {
+                let _ = on_event_stdout.send(DownloadEvent::DebugLog {
+                    level: "stdout".to_string(),
+                    message: line.clone(),
+                });
+            }
             if let Some(evt) = parse_yt_dlp_line(&line) {
                 let _ = on_event_stdout.send(evt);
             }
@@ -273,6 +373,12 @@ pub async fn download(
     tauri::async_runtime::spawn(async move {
         let mut reader = tokio::io::BufReader::new(stderr).lines();
         while let Ok(Some(line)) = reader.next_line().await {
+            if debug_mode {
+                let _ = on_event_stderr.send(DownloadEvent::DebugLog {
+                    level: "stderr".to_string(),
+                    message: line.clone(),
+                });
+            }
             if let Some(evt) = parse_yt_dlp_line(&line) {
                 let _ = on_event_stderr.send(evt);
             }
@@ -284,7 +390,16 @@ pub async fn download(
         match child.wait().await {
             Ok(status) => {
                 if status.success() {
-                    let _ = on_event.send(DownloadEvent::Done { path: output_path });
+                    let observed_path = observed_output_path
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone())
+                        .unwrap_or(output_path);
+                    let final_path = crate::title::clean_final_download_path(&observed_path);
+                    if final_path != observed_path {
+                        let _ = std::fs::rename(&observed_path, &final_path);
+                    }
+                    let _ = on_event.send(DownloadEvent::Done { path: final_path });
                 } else {
                     let _ = on_event.send(DownloadEvent::Error {
                         message: format!(

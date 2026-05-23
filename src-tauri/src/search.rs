@@ -1,9 +1,8 @@
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use tauri::Manager;
 use tokio::io::AsyncBufReadExt;
-use tokio::process::Command;
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub struct SearchResult {
@@ -35,6 +34,10 @@ pub enum SearchEvent {
         used_fallback: bool,
     },
     Error {
+        message: String,
+    },
+    DebugLog {
+        level: String,
         message: String,
     },
 }
@@ -202,6 +205,159 @@ pub async fn search_youtube_api(
     Ok(results)
 }
 
+async fn search_youtube_web(query: &str) -> Result<Vec<SearchResult>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+        .build()
+        .map_err(|e| format!("build YouTube web client: {}", e))?;
+
+    let html = client
+        .get("https://www.youtube.com/results")
+        .query(&[("search_query", query)])
+        .send()
+        .await
+        .map_err(|e| format!("YouTube web search request failed: {}", e))?
+        .text()
+        .await
+        .map_err(|e| format!("YouTube web search response failed: {}", e))?;
+
+    parse_youtube_web_results(&html)
+}
+
+fn parse_youtube_web_results(html: &str) -> Result<Vec<SearchResult>, String> {
+    let json_text = extract_yt_initial_data(html)
+        .ok_or_else(|| "YouTube web search did not include ytInitialData".to_string())?;
+    let json: serde_json::Value = serde_json::from_str(&json_text)
+        .map_err(|e| format!("parse ytInitialData: {}", e))?;
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    collect_video_renderers(&json, &mut results, &mut seen);
+    results.truncate(10);
+    Ok(results)
+}
+
+fn extract_yt_initial_data(html: &str) -> Option<String> {
+    let marker = "ytInitialData";
+    let marker_pos = html.find(marker)?;
+    let after_marker = &html[marker_pos..];
+    let start_rel = after_marker.find('{')?;
+    let json_start = marker_pos + start_rel;
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for (offset, ch) in html[json_start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(html[json_start..json_start + offset + ch.len_utf8()].to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn collect_video_renderers(
+    value: &serde_json::Value,
+    results: &mut Vec<SearchResult>,
+    seen: &mut HashSet<String>,
+) {
+    if results.len() >= 10 {
+        return;
+    }
+
+    match value {
+        serde_json::Value::Object(map) => {
+            if let Some(renderer) = map.get("videoRenderer") {
+                if let Some(result) = parse_video_renderer(renderer) {
+                    if seen.insert(result.id.clone()) {
+                        results.push(result);
+                    }
+                }
+            }
+            for child in map.values() {
+                collect_video_renderers(child, results, seen);
+                if results.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                collect_video_renderers(child, results, seen);
+                if results.len() >= 10 {
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn parse_video_renderer(renderer: &serde_json::Value) -> Option<SearchResult> {
+    let id = renderer.get("videoId")?.as_str()?.to_string();
+    let title = text_value(renderer.get("title")?)?;
+    let channel = renderer
+        .get("ownerText")
+        .and_then(text_value)
+        .or_else(|| renderer.get("longBylineText").and_then(text_value))
+        .unwrap_or_default();
+    let duration = renderer
+        .get("lengthText")
+        .and_then(text_value)
+        .unwrap_or_else(|| "?".to_string());
+    let thumbnail_url = renderer
+        .pointer("/thumbnail/thumbnails")
+        .and_then(|v| v.as_array())
+        .and_then(|items| items.last())
+        .and_then(|item| item.get("url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://img.youtube.com/vi/{}/mqdefault.jpg", id));
+
+    Some(SearchResult {
+        id,
+        title,
+        thumbnail_url,
+        duration,
+        channel,
+    })
+}
+
+fn text_value(value: &serde_json::Value) -> Option<String> {
+    if let Some(simple) = value.get("simpleText").and_then(|v| v.as_str()) {
+        return Some(simple.to_string());
+    }
+    let runs = value.get("runs")?.as_array()?;
+    let text = runs
+        .iter()
+        .filter_map(|run| run.get("text").and_then(|v| v.as_str()))
+        .collect::<Vec<_>>()
+        .join("");
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
 /// Search YouTube using yt-dlp's built-in search (ytsearch5:).
 /// Collects all stdout at once — do NOT stream line-by-line.
 #[tauri::command]
@@ -212,6 +368,7 @@ pub async fn search_ytdlp(query: String) -> Result<Vec<SearchResult>, String> {
 
     let output = crate::download::ytdlp_command(&ytdlp_path)
         .args([
+            "--ignore-config",
             "--print",
             "%(id)s\t%(title)s\t%(thumbnail)s\t%(duration_string)s\t%(channel)s",
             "--flat-playlist",
@@ -270,9 +427,23 @@ pub async fn search(
         || normalized_query.starts_with("https://")
         || normalized_query.starts_with("youtu.be");
 
+    let _ = on_result.send(SearchEvent::DebugLog {
+        level: "info".to_string(),
+        message: format!(
+            "search start kind={} api_key={} query={}",
+            if is_url { "url" } else { "keyword" },
+            api_key.as_ref().is_some_and(|k| !k.trim().is_empty()),
+            normalized_query
+        ),
+    });
+
     if is_url {
         // Single-video metadata via yt-dlp
         let ytdlp_path = crate::download::locate_sidecar("yt-dlp")?;
+        let _ = on_result.send(SearchEvent::DebugLog {
+            level: "info".to_string(),
+            message: format!("url lookup using yt-dlp={}", ytdlp_path.display()),
+        });
 
         let cookie_args = {
             let state = app.state::<crate::state::AppState>();
@@ -281,6 +452,7 @@ pub async fn search(
 
         let output = crate::download::ytdlp_command(&ytdlp_path)
             .args([
+                "--ignore-config",
                 "--print",
                 "%(id)s\t%(title)s\t%(thumbnail)s\t%(duration_string)s\t%(channel)s",
                 "--no-warnings",
@@ -292,12 +464,19 @@ pub async fn search(
             .await
             .map_err(|e| format!("Failed to spawn yt-dlp for URL lookup: {}", e))?;
 
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for line in stderr.lines().filter(|l| !l.trim().is_empty()).take(8) {
+            let _ = on_result.send(SearchEvent::DebugLog {
+                level: "stderr".to_string(),
+                message: line.trim().to_string(),
+            });
+        }
+
         let stdout = String::from_utf8_lossy(&output.stdout);
         let line = stdout.trim();
 
         if line.is_empty() {
             // Surface the real yt-dlp error from stderr instead of failing silently
-            let stderr = String::from_utf8_lossy(&output.stderr);
             let err_line = stderr
                 .lines()
                 .find(|l| l.contains("ERROR:"))
@@ -338,9 +517,17 @@ pub async fn search(
 
     if let Some(key) = key {
         // Try YouTube API first
+        let _ = on_result.send(SearchEvent::DebugLog {
+            level: "info".to_string(),
+            message: "keyword search trying YouTube Data API".to_string(),
+        });
         match search_youtube_api(query.clone(), key).await {
             Ok(results) => {
                 let total = results.len();
+                let _ = on_result.send(SearchEvent::DebugLog {
+                    level: "info".to_string(),
+                    message: format!("YouTube Data API returned {} results", total),
+                });
                 for r in results {
                     let _ = on_result.send(SearchEvent::Result {
                         id: r.id,
@@ -354,17 +541,73 @@ pub async fn search(
                 return Ok(());
             }
             Err(e) => {
-                eprintln!("YouTube API search failed (falling back to yt-dlp): {}", e);
+                let _ = on_result.send(SearchEvent::DebugLog {
+                    level: "warn".to_string(),
+                    message: format!("YouTube Data API failed; falling back to web search: {}", e),
+                });
+                eprintln!("YouTube API search failed (falling back to web search): {}", e);
             }
         }
     }
 
-    // Fallback: stream yt-dlp results line-by-line
-    let ytdlp_path = crate::download::locate_sidecar("yt-dlp")?;
+    let _ = on_result.send(SearchEvent::DebugLog {
+        level: "info".to_string(),
+        message: "keyword search trying YouTube web fallback".to_string(),
+    });
+    match search_youtube_web(&query).await {
+        Ok(results) if !results.is_empty() => {
+            let total = results.len();
+            let _ = on_result.send(SearchEvent::DebugLog {
+                level: "info".to_string(),
+                message: format!("YouTube web fallback returned {} results", total),
+            });
+            for r in results {
+                let _ = on_result.send(SearchEvent::Result {
+                    id: r.id,
+                    title: r.title,
+                    thumbnail_url: r.thumbnail_url,
+                    duration: r.duration,
+                    channel: r.channel,
+                });
+            }
+            let _ = on_result.send(SearchEvent::Done { total, used_fallback: true });
+            return Ok(());
+        }
+        Ok(_) => {
+            let _ = on_result.send(SearchEvent::DebugLog {
+                level: "warn".to_string(),
+                message: "YouTube web fallback returned no results; trying yt-dlp".to_string(),
+            });
+        }
+        Err(e) => {
+            let _ = on_result.send(SearchEvent::DebugLog {
+                level: "warn".to_string(),
+                message: format!("YouTube web fallback failed; trying yt-dlp: {}", e),
+            });
+        }
+    }
+
+    // Last-resort fallback: stream yt-dlp results line-by-line
+    let _ = on_result.send(SearchEvent::DebugLog {
+        level: "info".to_string(),
+        message: "locating yt-dlp for keyword search".to_string(),
+    });
+    let ytdlp_path = match crate::download::locate_sidecar("yt-dlp") {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = on_result.send(SearchEvent::Error { message: e.clone() });
+            return Err(e);
+        }
+    };
     let search_arg = format!("ytsearch5:{}", query);
+    let _ = on_result.send(SearchEvent::DebugLog {
+        level: "info".to_string(),
+        message: format!("keyword search using yt-dlp={} arg={}", ytdlp_path.display(), search_arg),
+    });
 
     let mut child = crate::download::ytdlp_command(&ytdlp_path)
         .args([
+            "--ignore-config",
             "--print",
             "%(id)s\t%(title)s\t%(thumbnail)s\t%(duration_string)s\t%(channel)s",
             "--flat-playlist",
@@ -385,27 +628,37 @@ pub async fn search(
     let mut reader = tokio::io::BufReader::new(stdout).lines();
     let mut count = 0usize;
 
-    while let Ok(Some(line)) = reader.next_line().await {
-        let parts: Vec<&str> = line.splitn(5, '\t').collect();
-        if parts.len() >= 2 {
-            let id = parts[0].to_string();
-            let thumbnail_url = if parts.get(2).map_or(true, |t| t.is_empty() || *t == "NA") {
-                format!("https://img.youtube.com/vi/{}/mqdefault.jpg", id)
-            } else {
-                parts[2].to_string()
-            };
-            let duration = parts.get(3).unwrap_or(&"?").to_string();
-            let channel = parts.get(4).unwrap_or(&"").to_string();
+    let read_result = tokio::time::timeout(std::time::Duration::from_secs(45), async {
+        while let Ok(Some(line)) = reader.next_line().await {
+            let parts: Vec<&str> = line.splitn(5, '\t').collect();
+            if parts.len() >= 2 {
+                let id = parts[0].to_string();
+                let thumbnail_url = if parts.get(2).map_or(true, |t| t.is_empty() || *t == "NA") {
+                    format!("https://img.youtube.com/vi/{}/mqdefault.jpg", id)
+                } else {
+                    parts[2].to_string()
+                };
+                let duration = parts.get(3).unwrap_or(&"?").to_string();
+                let channel = parts.get(4).unwrap_or(&"").to_string();
 
-            let _ = on_result.send(SearchEvent::Result {
-                id,
-                title: parts[1].to_string(),
-                thumbnail_url,
-                duration,
-                channel,
-            });
-            count += 1;
+                let _ = on_result.send(SearchEvent::Result {
+                    id,
+                    title: parts[1].to_string(),
+                    thumbnail_url,
+                    duration,
+                    channel,
+                });
+                count += 1;
+            }
         }
+    }).await;
+
+    if read_result.is_err() {
+        let _ = child.kill().await;
+        let _ = on_result.send(SearchEvent::Error {
+            message: "Search timed out after 45 seconds while waiting for yt-dlp.".to_string(),
+        });
+        return Ok(());
     }
     drop(reader);
 
@@ -413,6 +666,12 @@ pub async fn search(
     use tokio::io::AsyncReadExt;
     let mut stderr_buf = String::new();
     let _ = tokio::io::BufReader::new(stderr_handle).read_to_string(&mut stderr_buf).await;
+    for line in stderr_buf.lines().filter(|l| !l.trim().is_empty()).take(12) {
+        let _ = on_result.send(SearchEvent::DebugLog {
+            level: "stderr".to_string(),
+            message: line.trim().to_string(),
+        });
+    }
 
     let status = child.wait().await.map_err(|e| format!("yt-dlp wait: {}", e))?;
     if !status.success() && count == 0 {
@@ -455,6 +714,10 @@ pub enum PlaylistTrackEvent {
     Error {
         message: String,
     },
+    DebugLog {
+        level: String,
+        message: String,
+    },
 }
 
 /// Streams playlist track metadata via yt-dlp --flat-playlist --print.
@@ -465,9 +728,14 @@ pub async fn search_playlist(
     on_track: tauri::ipc::Channel<PlaylistTrackEvent>,
 ) -> Result<(), String> {
     let ytdlp_path = crate::download::locate_sidecar("yt-dlp")?;
+    let _ = on_track.send(PlaylistTrackEvent::DebugLog {
+        level: "info".to_string(),
+        message: format!("playlist search using yt-dlp={} url={}", ytdlp_path.display(), url),
+    });
 
     let mut child = crate::download::ytdlp_command(&ytdlp_path)
         .args([
+            "--ignore-config",
             "--flat-playlist",
             "--print",
             "%(id)s\t%(title)s\t%(thumbnail)s\t%(duration_string)s\t%(channel)s",
@@ -513,6 +781,10 @@ pub async fn search_playlist(
             message: "Failed to fetch playlist tracks".to_string(),
         });
     } else {
+        let _ = on_track.send(PlaylistTrackEvent::DebugLog {
+            level: "info".to_string(),
+            message: format!("playlist search done total={}", count),
+        });
         let _ = on_track.send(PlaylistTrackEvent::Done { total: count });
     }
     Ok(())

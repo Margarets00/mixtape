@@ -8,11 +8,17 @@ pub fn parse_ytdlp_error(line: &str) -> Option<String> {
             "This video is not available in your region or YouTube is blocking the request.".into(),
         );
     }
+    if line.contains("rate-limited") || line.contains("rate_limited") {
+        return Some("YouTube rate limit reached. Wait up to an hour before retrying.".into());
+    }
     if line.contains("Video unavailable") || line.contains("This video is not available") {
         return Some("This video is unavailable or has been removed.".into());
     }
     if line.contains("Sign in to confirm") || line.contains("Private video") {
         return Some("This video is private and cannot be downloaded.".into());
+    }
+    if line.contains("only available to Music Premium") || line.contains("Music Premium members") {
+        return Some("This track is YouTube Music Premium exclusive. Enable cookie authentication in Settings and make sure you're logged in with a Premium account.".into());
     }
     if line.contains("ffmpeg not found") || line.contains("ffprobe and ffmpeg not found") {
         return Some("ffmpeg binary is missing. Reinstall the app.".into());

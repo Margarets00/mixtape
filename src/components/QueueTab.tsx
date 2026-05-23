@@ -3,9 +3,10 @@ import { invoke, Channel } from '@tauri-apps/api/core';
 import { load } from '@tauri-apps/plugin-store';
 import type { QueueAction, QueueItem, HistoryEntry } from '../App';
 import { QueueItemRow } from './QueueItem';
+import type { AddDebugLog } from '../debug';
 
 interface DownloadEvent {
-  type: 'Starting' | 'Progress' | 'Postprocessing' | 'Done' | 'Error' | 'RetryWait';
+  type: 'Starting' | 'Progress' | 'Postprocessing' | 'Done' | 'Error' | 'RetryWait' | 'DebugLog';
   data?: {
     percent?: number;
     speed?: string;
@@ -15,6 +16,7 @@ interface DownloadEvent {
     attempt?: number;
     wait_secs?: number;
     remaining_secs?: number;
+    level?: string;
   };
 }
 
@@ -23,6 +25,8 @@ interface QueueTabProps {
   dispatch: React.Dispatch<QueueAction>;
   onNavigateSettings: () => void;
   onHistoryUpdate?: () => void;
+  debugMode?: boolean;
+  onDebugLog?: AddDebugLog;
 }
 
 async function addToHistory(item: QueueItem, filePath: string) {
@@ -60,7 +64,14 @@ async function notifyDownloadComplete(title: string) {
   }
 }
 
-export function QueueTab({ queue, dispatch, onNavigateSettings, onHistoryUpdate }: QueueTabProps) {
+export function QueueTab({
+  queue,
+  dispatch,
+  onNavigateSettings,
+  onHistoryUpdate,
+  debugMode = false,
+  onDebugLog,
+}: QueueTabProps) {
   const [saveDir, setSaveDir] = useState('');
   const [isDownloading, setIsDownloading] = useState(false);
 
@@ -136,11 +147,19 @@ export function QueueTab({ queue, dispatch, onNavigateSettings, onHistoryUpdate 
           break;
         }
         case 'Error':
+          if (debugMode) {
+            onDebugLog?.('queue', `${item.title}: ${event.data?.message ?? 'Unknown error'}`);
+          }
           dispatch({
             type: 'UPDATE_STATUS',
             id: item.id,
             status: { type: 'error', message: event.data?.message ?? 'Unknown error' },
           });
+          break;
+        case 'DebugLog':
+          if (debugMode && event.data?.message) {
+            onDebugLog?.(`yt-dlp/${event.data.level ?? 'debug'}`, event.data.message);
+          }
           break;
         case 'RetryWait':
           dispatch({
@@ -159,11 +178,13 @@ export function QueueTab({ queue, dispatch, onNavigateSettings, onHistoryUpdate 
 
     await invoke('queue_download', {
       itemId: item.id,
+      itemTitle: item.title,
       videoUrl,
       saveDir,
       filenamePattern: filenamePattern || null,
       embedThumbnail: embedThumbnail !== null ? embedThumbnail : true,
       metadataOverrides: item.metadataOverrides || null,
+      debugMode,
       onEvent,
     });
   };
@@ -188,6 +209,9 @@ export function QueueTab({ queue, dispatch, onNavigateSettings, onHistoryUpdate 
         await downloadItem(item);
       } catch (e) {
         console.error('downloadItem failed:', e);
+        if (debugMode) {
+          onDebugLog?.('queue', `downloadItem failed for ${item.title}: ${String(e)}`);
+        }
         dispatch({
           type: 'UPDATE_STATUS',
           id: item.id,
@@ -210,6 +234,9 @@ export function QueueTab({ queue, dispatch, onNavigateSettings, onHistoryUpdate 
     dispatch({ type: 'UPDATE_STATUS', id, status: { type: 'pending' } });
     downloadItem({ ...item, status: { type: 'pending' } }).catch((e) => {
       console.error('retry failed:', e);
+      if (debugMode) {
+        onDebugLog?.('queue', `retry failed for ${item.title}: ${String(e)}`);
+      }
       dispatch({ type: 'UPDATE_STATUS', id, status: { type: 'error', message: String(e) } });
     });
   };

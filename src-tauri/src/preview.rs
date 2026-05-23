@@ -12,6 +12,7 @@ pub async fn preview_start(
 
     let ytdlp = crate::download::locate_sidecar("yt-dlp")?;
     let ffmpeg = crate::download::locate_sidecar("ffmpeg")?;
+    let ffmpeg_location = crate::download::ffmpeg_location_arg(&ffmpeg);
     let tmp_path = std::env::temp_dir().join(format!("preview_{}.mp3", video_id));
 
     // Delete stale temp file if it exists
@@ -24,20 +25,23 @@ pub async fn preview_start(
 
     let mut child = tokio::process::Command::new(&ytdlp)
         .args([
+            "--ignore-config",
             "--download-sections",
             "*0-60",
+            "-f",
+            "bestaudio/best",
             "-x",
             "--audio-format",
             "mp3",
             "--ffmpeg-location",
-            ffmpeg.to_str().unwrap(),
+            &ffmpeg_location,
             "--no-warnings",
             "--no-playlist",
             "-o",
             tmp_path.to_str().unwrap(),
-            &video_url,
         ])
         .args(&cookie_args)
+        .arg(&video_url)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()

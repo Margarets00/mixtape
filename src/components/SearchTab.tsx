@@ -7,9 +7,10 @@ import type { SearchResult } from './SearchResultRow';
 import { PlaylistTrackRow } from './PlaylistTrackRow';
 import type { PlaylistTrack } from './PlaylistTrackRow';
 import type { QueueAction, QueueItem, PreviewTrack, SearchState } from '../App';
+import type { AddDebugLog } from '../debug';
 
 interface SearchEvent {
-  type: 'Result' | 'Done' | 'Error';
+  type: 'Result' | 'Done' | 'Error' | 'DebugLog';
   data?: {
     id?: string;
     title?: string;
@@ -19,11 +20,12 @@ interface SearchEvent {
     total?: number;
     used_fallback?: boolean;
     message?: string;
+    level?: string;
   };
 }
 
 interface PlaylistTrackEvent {
-  type: 'Track' | 'Done' | 'Error';
+  type: 'Track' | 'Done' | 'Error' | 'DebugLog';
   data?: {
     id?: string;
     title?: string;
@@ -32,6 +34,7 @@ interface PlaylistTrackEvent {
     channel?: string;
     total?: number;
     message?: string;
+    level?: string;
   };
 }
 
@@ -44,6 +47,8 @@ interface SearchTabProps {
   downloadedIds?: Set<string>;
   searchState: SearchState;
   onSearchStateChange: (s: SearchState) => void;
+  debugMode?: boolean;
+  onDebugLog?: AddDebugLog;
 }
 
 function isYoutubeUrl(input: string): boolean {
@@ -92,6 +97,8 @@ export function SearchTab({
   downloadedIds,
   searchState,
   onSearchStateChange,
+  debugMode = false,
+  onDebugLog,
 }: SearchTabProps) {
   const { query, results, isSearching, hasSearched, usedFallback, isPlaylist, playlistTracks, selectedIds, playlistLoading } = searchState;
 
@@ -128,6 +135,7 @@ export function SearchTab({
     if (!query.trim()) return;
 
     const trimmed = query.trim();
+    const startedAt = performance.now();
     setSearchError(null);
 
     // Playlist URL branch
@@ -157,12 +165,23 @@ export function SearchTab({
             playlistTracks: [...searchStateRef.current.playlistTracks, track],
           });
         } else if (event.type === 'Done') {
+          if (debugMode) {
+            onDebugLog?.('playlist-search', `done in ${Math.round(performance.now() - startedAt)}ms`);
+          }
           onSearchStateChange({ ...searchStateRef.current, playlistLoading: false });
         } else if (event.type === 'Error') {
+          if (debugMode) {
+            onDebugLog?.('playlist-search', event.data?.message ?? 'Playlist search error');
+          }
           onSearchStateChange({ ...searchStateRef.current, playlistLoading: false });
+        } else if (event.type === 'DebugLog' && debugMode && event.data?.message) {
+          onDebugLog?.(`playlist-search/${event.data.level ?? 'debug'}`, event.data.message);
         }
       };
 
+      if (debugMode) {
+        onDebugLog?.('playlist-search', `start: ${trimmed}`);
+      }
       await invoke('search_playlist', { url: trimmed, onTrack });
       return;
     }
@@ -196,6 +215,9 @@ export function SearchTab({
       update({ results: [], hasSearched: false, isPlaylist: false });
 
       try {
+        if (debugMode) {
+          onDebugLog?.('url-search', `start: ${cleanUrl}`);
+        }
         const store = await load('app-settings.json', { defaults: {} });
         const apiKey = await store.get<string | null>('youtube_api_key');
 
@@ -212,9 +234,14 @@ export function SearchTab({
                 channel: event.data.channel ?? '',
               });
             } else if (event.type === 'Done') {
+              if (debugMode) {
+                onDebugLog?.('url-search', `done in ${Math.round(performance.now() - startedAt)}ms`);
+              }
               resolve();
             } else if (event.type === 'Error') {
               reject(new Error(event.data?.message ?? 'Search error'));
+            } else if (event.type === 'DebugLog' && debugMode && event.data?.message) {
+              onDebugLog?.(`url-search/${event.data.level ?? 'debug'}`, event.data.message);
             }
           };
           invoke('search', { query: cleanUrl, apiKey: apiKey || null, onResult }).catch(reject);
@@ -242,6 +269,9 @@ export function SearchTab({
       } catch (err) {
         console.error('URL fetch failed:', err);
         const msg = err instanceof Error ? err.message : String(err);
+        if (debugMode) {
+          onDebugLog?.('url-search', msg);
+        }
         showToast(msg ? `~ ${msg} ~` : '~ 영상 정보를 가져오는 데 실패했어요 ~');
       } finally {
         setIsAddingUrl(false);
@@ -262,11 +292,17 @@ export function SearchTab({
     try {
       const store = await load('app-settings.json', { defaults: {} });
       const apiKey = await store.get<string | null>('youtube_api_key');
+      if (debugMode) {
+        onDebugLog?.('search', `start: "${trimmed}" api_key=${Boolean(apiKey)}`);
+      }
 
       const accumulated: SearchResult[] = [];
       const onResult = new Channel<SearchEvent>();
       onResult.onmessage = (event) => {
         if (event.type === 'Result' && event.data) {
+          if (debugMode && accumulated.length === 0) {
+            onDebugLog?.('search', `first result in ${Math.round(performance.now() - startedAt)}ms`);
+          }
           accumulated.push({
             id: event.data.id ?? '',
             title: event.data.title ?? '',
@@ -279,6 +315,12 @@ export function SearchTab({
             results: [...accumulated],
           });
         } else if (event.type === 'Done') {
+          if (debugMode) {
+            onDebugLog?.(
+              'search',
+              `done in ${Math.round(performance.now() - startedAt)}ms total=${event.data?.total ?? accumulated.length} fallback=${event.data?.used_fallback ?? false}`
+            );
+          }
           onSearchStateChange({
             ...searchStateRef.current,
             results: [...accumulated],
@@ -287,8 +329,13 @@ export function SearchTab({
           });
         } else if (event.type === 'Error') {
           const msg = event.data?.message ?? 'Search failed';
+          if (debugMode) {
+            onDebugLog?.('search', msg);
+          }
           setSearchError(msg);
           onSearchStateChange({ ...searchStateRef.current, results: [], isSearching: false });
+        } else if (event.type === 'DebugLog' && debugMode && event.data?.message) {
+          onDebugLog?.(`search/${event.data.level ?? 'debug'}`, event.data.message);
         }
       };
 
@@ -296,6 +343,9 @@ export function SearchTab({
     } catch (err) {
       console.error('Search failed:', err);
       const msg = err instanceof Error ? err.message : String(err);
+      if (debugMode) {
+        onDebugLog?.('search', msg);
+      }
       setSearchError(msg || 'Search failed — check your connection or try again');
       onSearchStateChange({ ...searchStateRef.current, results: [], isSearching: false });
     }
